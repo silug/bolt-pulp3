@@ -46,9 +46,19 @@ plan pulp3::in_one_container::create_settings (
     }
     | SETTINGS
 
+  # Current pulpcore refuses to serve requests without SECRET_KEY. Generate it
+  # inside the container, so the value never passes through Bolt or its logs,
+  # and keep the key that an existing settings volume already holds.
+  $write_settings = @(WRITE_SETTINGS/L)
+    key=$(grep ^SECRET_KEY= /pulp/settings.py 2>/dev/null); \
+    cat > /pulp/settings.py; \
+    test -n "$key" || key="SECRET_KEY=\"$(head -c 48 /dev/urandom | base64 | tr -d \\n)\""; \
+    echo "$key" >> /pulp/settings.py
+    |-WRITE_SETTINGS
+
   catch_errors() || {
     $tmp_container_out         = run_command("${runtime_exe} run -id --name ${container_name}_tmp --volume ${container_name}-settings:/pulp centos:8", $host) # lint:ignore:140chars
-    $create_settings_py_out    = run_command("(${runtime_exe} exec -i ${container_name}_tmp sh -c 'cat > /pulp/settings.py') << EOM\n${pulp_settings}\nEOM", $host) # lint:ignore:140chars
+    $create_settings_py_out    = run_command("(${runtime_exe} exec -i ${container_name}_tmp sh -c '${write_settings}') << EOM\n${pulp_settings}\nEOM", $host) # lint:ignore:140chars
     $destroy_tmp_container_out = run_command("${runtime_exe} rm -f ${container_name}_tmp", $host)
   }
 }

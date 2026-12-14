@@ -52,9 +52,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Ruby 3.2
 - Generated reposync script works with dnf 5, which has no `--downloadcomps`
 - Generated reposync script no longer fails on hosts where `/bin/sh` is not bash
-- Default Pulp image is now `pulp/pulp:3.28`. The `3.23` image (pulpcore
+- Default Pulp image is now `pulp/pulp:3.126.0`. The `3.23` image (pulpcore
   3.23.21) failed syncs from `file://` remotes such as imported RHEL media,
   because it tried to delete the source files
+- `pulp3::in_one_container` writes a randomly generated `SECRET_KEY` to the
+  Pulp settings file, and keeps the key of an existing settings volume.
+  Current Pulp images answered every request with HTTP 500 without one
 
 ## [0.3.0] - 2021-08-26
 
