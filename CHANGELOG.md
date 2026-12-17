@@ -25,6 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Created `CHANGELOG.md` for project
 - Updated RPMs in `build/**/*.yaml` files
 - Updated to Pulp API change in `ContentPackagesAPI.create`
+- `slim-pulp-repo-copy.rb` accepts a module with no stream (such as
+  `llvm-toolset`) and uses the repo's default stream for it
 
 ### Changed
 
@@ -58,6 +60,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `pulp3::in_one_container` writes a randomly generated `SECRET_KEY` to the
   Pulp settings file, and keeps the key of an existing settings volume.
   Current Pulp images answered every request with HTTP 500 without one
+- `slim-pulp-repo-copy.rb` selects the newest build of each module that is
+  compatible with the other requested module streams. Builds that differed only
+  in the streams they require (such as `perl-DBI:1.641`, which has one build for
+  each `perl` stream) were picked arbitrarily
+- `slim-pulp-repo-copy.rb` takes RPMs that belong to a requested module from the
+  selected build, instead of from whichever stream had the highest version (such
+  as `postgresql-server` 18 when `postgresql:16` was requested)
+- `slim-pulp-repo-copy.rb` hides the unselected builds of requested modules from
+  Pulp's dependency solver. The solver could add RPMs from them that dnf then
+  refused to install (such as `perl-libnetcfg` 5.32 alongside `perl:5.26`)
+- `slim-pulp-repo-copy.rb` compares module versions as numbers and RPM versions
+  by RPM's own rules. It compared them as text, so `1.5.2-8` beat `1.5.2-10`
+- `slim-pulp-repo-copy.rb` no longer copies the defaults of unrelated modules
+  whose stream has the same name as a requested one
 
 ## [0.3.0] - 2021-08-26
 

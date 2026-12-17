@@ -682,7 +682,7 @@ class Pulp3RpmRepoSlimmer
     api_results = paginate do |paging|
       @ContentModulemdDefaultsAPI.list({
         repository_version: repo_version_href,
-        name__in: reqs.map{|x| x[:name] },
+        module__in: reqs.map{|x| x[:name] },
         stream__in: reqs.map{|x| x[:stream] },
       }.merge(paging))
     end
@@ -699,63 +699,156 @@ class Pulp3RpmRepoSlimmer
     api_results.map{|x| x.pulp_href }
   end
 
-  def get_modulemd_hrefs(repo_version_href, modmd_reqs)
+  # @return [Hash] default stream of each module in the repo that has one
+  def get_default_streams(repo_version_href)
+    defaults = paginate do |paging|
+      @ContentModulemdDefaultsAPI.list({ repository_version: repo_version_href }.merge(paging))
+    end
+    defaults.reject{|x| x.stream.to_s.empty? }.map{|x| [x._module, x.stream] }.to_h
+  end
+
+  # Give each module that was requested without a stream its default stream
+  def resolve_default_streams(repo_version_href, modmd_reqs, default_streams)
+    missing = modmd_reqs.map{|x| x['stream'] }.reject{|x| x.include?(':') || default_streams.key?(x) }
+    unless missing.empty?
+      repo = @ReposAPI.read(File.dirname(File.dirname(repo_version_href))+'/')
+      fail_msg = "\nFATAL: Repo #{repo.name} has no default stream for #{missing.size} modules requested without one:\n  - #{missing.join("\n  - ")}\n\n"
+      @log.fatal fail_msg
+      fail fail_msg
+    end
+
+    modmd_reqs.map do |x|
+      x['stream'].include?(':') ? x : x.merge('stream' => "#{x['stream']}:#{default_streams[x['stream']]}")
+    end
+  end
+
+  # Whether a module build can be used together with a set of module streams
+  #
+  # A stream can have several builds of the same version that differ only in
+  # the streams of other modules they require (e.g., perl-DBI:1.641 has one
+  # build for each perl stream).
+  #
+  # @param streams [Hash] module name => Array of streams.  Requirements on
+  #   modules that are not in the Hash are ignored.
+  def modulemd_compatible?(modulemd, streams)
+    dependencies = modulemd.dependencies || []
+    return true if dependencies.empty?
+
+    # Each entry is an alternative set of requirements
+    dependencies.any? do |dep|
+      requires = dep[:requires] || dep['requires'] || {}
+      requires.all? do |name, required|
+        available = streams[name.to_s]
+        next true unless available
+
+        # `-stream` excludes a stream, and an empty list accepts any stream
+        excluded, accepted = required.map(&:to_s).partition{|x| x.start_with?('-') }
+        available.any? do |x|
+          accepted.empty? ? !excluded.include?("-#{x}") : accepted.include?(x)
+        end
+      end
+    end
+  end
+
+  # Select one build for each requested module stream: the newest one that is
+  # compatible with the other requested streams
+  #
+  # @return [Array<Array>] the selected builds, and every other build (of any
+  #   stream) of the requested modules
+  def select_modulemds(repo_version_href, modmd_reqs, default_streams)
     unless modmd_reqs && modmd_reqs.size > 0
-      @log.verbose("No modulemds given for repo #{repo_version_href}; skipping get_modulemd_hrefs")
-      return []
+      @log.verbose("No modulemds given for repo #{repo_version_href}; skipping select_modulemds")
+      return [[], []]
     end
     reqs = modmd_reqs_to_hashes( modmd_reqs ).uniq
+    repo = @ReposAPI.read(File.dirname(File.dirname(repo_version_href))+'/')
 
     all_results = paginate do |paging|
       @ContentModulemdsAPI.list({
         repository_version: repo_version_href,
         # In this case, the *__in: params take an actual array and *not( a
         # comma-delmited string:
-        name__in: reqs.map{|x| x[:name] },
-        stream__in: reqs.map{|x| x[:stream] },
-        fields: 'name,stream,version,context,arch,pulp_href',
+        name__in: reqs.map{|x| x[:name] }.uniq,
+        fields: 'name,stream,version,context,arch,dependencies,packages,pulp_href',
       }.merge(paging))
     end
 
-    # GET rpm/modulmds/ does not accept query parameters to filter by module
-    # version, context, or arch, so we do it with the results
-    api_results = all_results.select do |x|
-      reqs.any? do |r|
-        ns_ok = x.name == r[:name] && x.stream == r[:stream]
-        # V:C:A are optional fields in the yaml file's modules
-        # so only fail if they aren specified bu don't match
-        v_ok = r[:version] ? x.version == r[:version]: true
-        c_ok = r[:context] ? x.context == r[:context] : true
-        a_ok = r[:arch] ? x.arch == r[:arch] : true
-        ns_ok && v_ok && c_ok && a_ok
+    requested_streams = reqs.group_by{|r| r[:name] }.transform_values{|rs| rs.map{|r| r[:stream] } }
+    usual_streams = default_streams.transform_values{|x| [x] }.merge(requested_streams)
+
+    missing = []
+    incompatible = []
+    selected = reqs.map do |r|
+      req_name = r.values.compact.join(':')
+
+      # V:C:A are optional fields in the yaml file's modules
+      builds = all_results.select do |x|
+        r.all?{|field, value| value.nil? || x.public_send(field) == value }
       end
+      if builds.empty?
+        missing << req_name
+        next
+      end
+
+      # A request for a specific context has already chosen its build
+      unless r[:context]
+        compatible = builds.select{|x| modulemd_compatible?(x, requested_streams) }
+        if compatible.empty?
+          incompatible << req_name
+          next
+        end
+        # Modules that were not requested will usually be at their default stream
+        usual = compatible.select{|x| modulemd_compatible?(x, usual_streams) }
+        builds = usual.empty? ? compatible : usual
+      end
+
+      build = builds.max_by{|x| [x.version.to_i, x.context.to_s] }
+      @log.verbose("Selected module build #{build.name}:#{build.stream}:#{build.version}:#{build.context} for '#{req_name}'")
+      build
     end
 
-    repo = @ReposAPI.read(File.dirname(File.dirname(repo_version_href))+'/')
-    # The API query above only takes one call, but it can return false
-    # positives (e.g., just name or just stream).  In addition, it can return
-    # multiple items for an ns with multiple versions/contexts/arches
-    # TODO: should we handle contexts and arches?
-    req_api_results = reqs.map do |r|
-      ns="#{r[:name]}:#{r[:stream]}"
-      res = api_results.select{|x| x.name == r[:name] && x.stream == r[:stream]}
-      if res.size > 1
-        @log.warn "WARNING: multiple modulemds matched for req '#{r}' in repo #{repo.name}; picking the latest version"
-        res = [res.sort_by{|x| x.version }.last]
-      end
-      [ns, res]
-    end.to_h
-
-    missing = req_api_results.select{|k,v| v.empty?}.map{|k,v| k }
+    errors = []
     unless missing.empty?
-      fail_msg = "\nFATAL: Repo #{repo.name} was missing #{missing.size} requested module streams:\n  - #{missing.join("\n  - ")}\n\n"
+      errors << "Repo #{repo.name} was missing #{missing.size} requested module streams:\n  - #{missing.join("\n  - ")}"
+    end
+    unless incompatible.empty?
+      errors << "Repo #{repo.name} has no build compatible with the other requested module streams for:\n  - #{incompatible.join("\n  - ")}"
+    end
+    unless errors.empty?
+      fail_msg = "\nFATAL: #{errors.join("\n\n")}\n\n"
       @log.fatal fail_msg
       fail fail_msg
     end
 
-    req_api_results.values.flatten.map{ |x| x.pulp_href }
+    selected.uniq!(&:pulp_href)
+    selected_hrefs = selected.map(&:pulp_href)
+    [selected, all_results.reject{|x| selected_hrefs.include?(x.pulp_href) }]
   end
 
+
+  # Pulp's dependency solver can use any RPM in the repo it copies from, even one
+  # from a module build that dnf would never offer alongside the selected builds.
+  # So copy from a version of the repo that doesn't have those builds.
+  #
+  # @return [String] href of the repo version to copy from
+  def ensure_available_repo_version(name, repo_version_href, modulemds, other_modulemds, labels)
+    return repo_version_href if other_modulemds.empty?
+
+    selected_rpm_hrefs = modulemds.flat_map{|x| x.packages || [] }
+    other_rpm_hrefs = other_modulemds.flat_map{|x| x.packages || [] }.uniq - selected_rpm_hrefs
+    repo = ensure_rpm_repo("#{name}.available", labels)
+
+    @log.verbose("Leaving #{other_modulemds.size} unselected module builds and #{other_rpm_hrefs.size} of their RPMs out of '#{repo.name}'")
+    content_change = PulpRpmClient::RepositoryAddRemoveContent.new(
+      base_version: repo_version_href,
+      remove_content_units: other_modulemds.map(&:pulp_href) + other_rpm_hrefs
+    )
+    async_response = @ReposAPI.modify(repo.pulp_href, content_change)
+    task_result = wait_for_task_to_complete(async_response.task)
+    raise PulpcoreClient::ApiError, "Pulp3 ERROR: Task #{async_response.task} failed:\n\n#{task_result.error['description']}" if task_result.state == 'failed'
+
+    @ReposAPI.read(repo.pulp_href).latest_version_href
+  end
 
   def get_packagegroup_hrefs(repo_version_href, pkggrp_reqs)
     unless pkggrp_reqs && pkggrp_reqs.size > 0
@@ -788,13 +881,15 @@ class Pulp3RpmRepoSlimmer
   #
   #   - We only want a single RPM for each name:
   #   - It should be the best version (NEVRA) available
+  #   - If a selected module build provides it, it must come from that build
   #   - There may be constraints for specific packages (particular/max version)
   #     - (in which case: pick the best of what's left)
   #   - Assumptions:
   #     - If `<name>.x86_64` exists, discard `<name>.i686` as unnecessary
   #     - Not sure about <name>.x86_64 & <name>.noarch (does this happen?)
   #
-  def get_rpm_hrefs(repo_version_href, rpm_reqs)
+  # @param modulemds [Array] module builds selected for the repo
+  def get_rpm_hrefs(repo_version_href, rpm_reqs, modulemds = [])
     unless rpm_reqs && rpm_reqs.size > 0
       @log.verbose("No rpms given for repo #{repo_version_href}; skipping get_rpm_hrefs")
       return []
@@ -806,6 +901,7 @@ class Pulp3RpmRepoSlimmer
     repo = @ReposAPI.read(File.dirname(File.dirname(repo_version_href))+'/')
 
     queried_rpms_count = 0
+    modular_hrefs = modulemds.flat_map{|x| x.packages || [] }.to_h{|x| [x, true] }
 
     # The API can only look for so many RPMs at a time, so query in batches
     rpm_reqs.each_slice(rpm_batch_size).to_a.each do |slice_of_rpms|
@@ -820,7 +916,8 @@ class Pulp3RpmRepoSlimmer
           # TODO is this reasonable?
           arch__in: ['noarch','x86_64','i686'],
           fields: 'epoch,name,version,release,arch,pulp_href,location_href',
-          order: 'version',
+          # Pulp sorts `evr` by RPM's version rules; `pk` keeps paging stable
+          ordering: ['evr', 'pk'],
         }.merge(paging))
       end
     end
@@ -830,6 +927,12 @@ class Pulp3RpmRepoSlimmer
       rpm_req = rpm_reqs.select{|r| r['name'] == rpm_name }.first
       n_rpms = api_results.select{|r| r.name == rpm_name }
       n_results = []
+
+      # Like dnf: RPMs from the selected module builds hide all others of the
+      # same name
+      if n_rpms.any?{|r| modular_hrefs.key?(r.pulp_href) }
+        n_rpms.select!{|r| modular_hrefs.key?(r.pulp_href) }
+      end
 
       # filter candidates based on constraints
       if rpm_req['version']
@@ -862,12 +965,9 @@ class Pulp3RpmRepoSlimmer
       n_rpms.map{|r| r.arch }.uniq.each do |arch|
         na_rpms = n_rpms.select{|r| r.arch == arch }
 
-        # pick the best RPM version (NEVR) for each arc
-        nevr_rpms = na_rpms.sort do |a,b|
-          [a.epoch, a.version, a.release] <=> [b.epoch, b.version, b.release]
-        end
-
-        n_results << nevr_rpms.last
+        # pick the best RPM version (NEVR) for each arch; the API results are
+        # already sorted from oldest to newest
+        n_results << na_rpms.last
       end
 
       # discard `<name>.i686` unless there is no `<name>.86_64`
@@ -978,10 +1078,15 @@ require 'pry'; binding.pry unless rpm_rpm_repository_version_href
     repos_to_mirror.each do |name, data|
       @log.info("== Ensuring slim repo mirror of '#{name}'")
       source_repo_version_href = get_repo_version_from_distro(name).pulp_href
-      required_rpm_hrefs = get_rpm_hrefs(source_repo_version_href, data['rpms']||[] )
+      modmd_reqs = data['modules'] || []
+      default_streams = modmd_reqs.empty? ? {} : get_default_streams(source_repo_version_href)
+      modmd_reqs = resolve_default_streams(source_repo_version_href, modmd_reqs, default_streams)
+      modulemds, other_modulemds = select_modulemds(source_repo_version_href, modmd_reqs, default_streams)
+      source_repo_version_href = ensure_available_repo_version(name, source_repo_version_href, modulemds, other_modulemds, pulp_labels)
+      required_rpm_hrefs = get_rpm_hrefs(source_repo_version_href, data['rpms']||[], modulemds)
       required_pkggrp_hrefs = get_packagegroup_hrefs(source_repo_version_href, data['packagegroups']||[])
-      required_modulemd_hrefs = get_modulemd_hrefs(source_repo_version_href, data['modules']||[])
-      required_modulemd_d_hrefs = get_modulemd_defaults_hrefs(source_repo_version_href, data['modules']||[])
+      required_modulemd_hrefs = modulemds.map{|x| x.pulp_href }
+      required_modulemd_d_hrefs = get_modulemd_defaults_hrefs(source_repo_version_href, modmd_reqs)
 
       slim_repo_name = name + '.slim'
       repo = ensure_rpm_repo(slim_repo_name, pulp_labels)
