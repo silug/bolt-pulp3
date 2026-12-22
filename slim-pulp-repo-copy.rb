@@ -826,22 +826,51 @@ class Pulp3RpmRepoSlimmer
   end
 
 
+  # Find the RPMs that a repo's `exclude_rpms` patterns match
+  #
+  # @param patterns [Array<String>] shell globs, each compared with both the
+  #   `name` and the `name.arch` of every RPM (`kernel-uek*`, `*.i686`)
+  # @return [Array<String>] hrefs of the matching RPMs
+  def get_excluded_rpm_hrefs(repo_version_href, patterns)
+    return [] if patterns.empty?
+
+    rpms = paginate(limit: 1000) do |paging|
+      @ContentPackagesAPI.list({
+        repository_version: repo_version_href,
+        fields: 'name,arch,pulp_href',
+      }.merge(paging))
+    end
+    excluded = rpms.select do |rpm|
+      patterns.any?{|x| File.fnmatch(x, rpm.name) || File.fnmatch(x, "#{rpm.name}.#{rpm.arch}") }
+    end
+
+    # Not an error: a pattern can be for only some of the OSes a config is used with
+    unused = patterns.select do |x|
+      excluded.none?{|rpm| File.fnmatch(x, rpm.name) || File.fnmatch(x, "#{rpm.name}.#{rpm.arch}") }
+    end
+    @log.warn "WARNING: exclude_rpms patterns that matched no RPMs: #{unused.join(', ')}" unless unused.empty?
+    @log.info "Excluding #{excluded.size} RPMs: #{excluded.map{|rpm| "#{rpm.name}.#{rpm.arch}" }.uniq.sort.join(', ')}"
+
+    excluded.map(&:pulp_href)
+  end
+
   # Pulp's dependency solver can use any RPM in the repo it copies from, even one
-  # from a module build that dnf would never offer alongside the selected builds.
-  # So copy from a version of the repo that doesn't have those builds.
+  # from a module build that dnf would never offer alongside the selected builds,
+  # or one that the config excludes. So copy from a version of the repo that
+  # doesn't have those builds and RPMs.
   #
   # @return [String] href of the repo version to copy from
-  def ensure_available_repo_version(name, repo_version_href, modulemds, other_modulemds, labels)
-    return repo_version_href if other_modulemds.empty?
+  def ensure_available_repo_version(name, repo_version_href, modulemds, other_modulemds, excluded_rpm_hrefs, labels)
+    return repo_version_href if other_modulemds.empty? && excluded_rpm_hrefs.empty?
 
     selected_rpm_hrefs = modulemds.flat_map{|x| x.packages || [] }
     other_rpm_hrefs = other_modulemds.flat_map{|x| x.packages || [] }.uniq - selected_rpm_hrefs
     repo = ensure_rpm_repo("#{name}.available", labels)
 
-    @log.verbose("Leaving #{other_modulemds.size} unselected module builds and #{other_rpm_hrefs.size} of their RPMs out of '#{repo.name}'")
+    @log.verbose("Leaving #{other_modulemds.size} unselected module builds and #{other_rpm_hrefs.size} of their RPMs, and #{excluded_rpm_hrefs.size} excluded RPMs, out of '#{repo.name}'")
     content_change = PulpRpmClient::RepositoryAddRemoveContent.new(
       base_version: repo_version_href,
-      remove_content_units: other_modulemds.map(&:pulp_href) + other_rpm_hrefs
+      remove_content_units: (other_modulemds.map(&:pulp_href) + other_rpm_hrefs + excluded_rpm_hrefs).uniq
     )
     async_response = @ReposAPI.modify(repo.pulp_href, content_change)
     task_result = wait_for_task_to_complete(async_response.task)
@@ -1082,7 +1111,8 @@ require 'pry'; binding.pry unless rpm_rpm_repository_version_href
       default_streams = modmd_reqs.empty? ? {} : get_default_streams(source_repo_version_href)
       modmd_reqs = resolve_default_streams(source_repo_version_href, modmd_reqs, default_streams)
       modulemds, other_modulemds = select_modulemds(source_repo_version_href, modmd_reqs, default_streams)
-      source_repo_version_href = ensure_available_repo_version(name, source_repo_version_href, modulemds, other_modulemds, pulp_labels)
+      excluded_rpm_hrefs = get_excluded_rpm_hrefs(source_repo_version_href, data['exclude_rpms']||[])
+      source_repo_version_href = ensure_available_repo_version(name, source_repo_version_href, modulemds, other_modulemds, excluded_rpm_hrefs, pulp_labels)
       required_rpm_hrefs = get_rpm_hrefs(source_repo_version_href, data['rpms']||[], modulemds)
       required_pkggrp_hrefs = get_packagegroup_hrefs(source_repo_version_href, data['packagegroups']||[])
       required_modulemd_hrefs = modulemds.map{|x| x.pulp_href }

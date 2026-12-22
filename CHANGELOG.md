@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `slim-pulp-repo-copy.rb` accepts an `exclude_rpms` list for a repo: shell
+  globs of RPMs (`name` or `name.arch`) to leave out of the slim repo, even
+  when a package group lists them or they could satisfy a dependency
 - Add support for `modulemd_defaults`
 - Update to Pulp 3:19
   - Set `retain_repo_versions` and `retain_package_versions` for speed
